@@ -134,6 +134,29 @@ img.save(r"{icon_path}", format="ICNS")
     # Configure cross-platform data delimiters
     separator = ';' if sys.platform == "win32" else ":"
     add_data_arg = f"frontend/dist{separator}frontend/dist"
+
+    # Locate Deno binary from the deno PyPI package so yt-dlp-ejs can solve
+    # YouTube JS challenges inside the frozen executable without system Deno.
+    deno_bin = None
+    try:
+        res = subprocess.run(
+            [python_exe, "-c", "import deno; print(deno.find_deno_bin())"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        candidate = res.stdout.strip()
+        if res.returncode == 0 and candidate and os.path.isfile(candidate):
+            deno_bin = candidate
+    except Exception:
+        pass
+    if not deno_bin:
+        fallback_deno = os.path.join(
+            os.path.dirname(python_exe),
+            "deno.exe" if sys.platform == "win32" else "deno",
+        )
+        if os.path.isfile(fallback_deno):
+            deno_bin = fallback_deno
     
     cmd = [
         python_exe,
@@ -145,7 +168,9 @@ img.save(r"{icon_path}", format="ICNS")
         "--name=Kinescope",
         f"--add-data={add_data_arg}",
         "--collect-all=webview",
-        "--collect-all=yt_dlp"
+        "--collect-all=yt_dlp",
+        "--collect-all=yt_dlp_ejs",
+        "--collect-all=certifi",
     ]
     
     if sys.platform == "win32":
@@ -157,6 +182,12 @@ img.save(r"{icon_path}", format="ICNS")
     if os.path.exists(bin_dir_path):
         log("Local bin/ directory detected. Bundling FFmpeg binaries into executable...")
         cmd.append(f"--add-data=bin{separator}bin")
+
+    if deno_bin:
+        log(f"Bundling Deno JS runtime from: {deno_bin}")
+        cmd.append(f"--add-binary={deno_bin}{separator}bin")
+    else:
+        log("Warning: Deno binary not found in .venv; YouTube JS extraction may require a system JS runtime.")
     
     # Append icon argument if generated successfully
     if os.path.exists(icon_path):

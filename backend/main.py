@@ -144,6 +144,8 @@ class Api:
             for key in settings:
                 if key in data and data[key] is not None:
                     settings[key] = data[key]
+            if settings['download_dir'] and not os.path.isdir(settings['download_dir']):
+                settings['download_dir'] = None
             settings['ffmpeg_path'] = ffmpeg_path
             return settings
         except Exception:
@@ -288,13 +290,43 @@ class Api:
         seen = set()
         while exc is not None and id(exc) not in seen:
             seen.add(id(exc))
-            if CookieLoadError is not None:
-                if isinstance(exc, CookieLoadError):
-                    return True
-            elif 'failed to load cookies' in str(exc).lower():
+            if CookieLoadError is not None and isinstance(exc, CookieLoadError):
+                return True
+            msg = str(exc).lower()
+            if (
+                'failed to load cookies' in msg
+                or ('could not copy' in msg and 'cookie' in msg)
+                or 'failed to decrypt with dpapi' in msg
+            ):
                 return True
             exc = exc.__cause__ or exc.__context__
         return False
+
+    def _js_runtimes(self):
+        """Returns yt-dlp js_runtimes config pointing at bundled Deno first,
+        while allowing Node/Bun/QuickJS fallback if present on PATH."""
+        deno_name = 'deno.exe' if sys.platform == 'win32' else 'deno'
+        candidates = []
+        if getattr(sys, 'frozen', False):
+            candidates.append(os.path.join(sys._MEIPASS, 'bin', deno_name))
+        candidates.append(os.path.join(self._get_bin_dir(), deno_name))
+
+        deno_path = next((p for p in candidates if p and os.path.isfile(p)), None)
+        if not deno_path:
+            try:
+                import deno
+                found = deno.find_deno_bin()
+                if found and os.path.isfile(found):
+                    deno_path = found
+            except Exception:
+                pass
+
+        return {
+            'deno': {'path': deno_path} if deno_path else {},
+            'node': {},
+            'bun': {},
+            'quickjs': {},
+        }
 
     def _run_ydl(self, base_opts, cookies, action):
         """Runs `action(ydl)` with authentication applied, retrying once signed
@@ -326,11 +358,15 @@ class Api:
                 'no_warnings': True,
                 'extract_flat': True,
                 'nocheckcertificate': True,
+                'js_runtimes': self._js_runtimes(),
             }
             info, cookie_warning = self._run_ydl(
                 ydl_opts, (options or {}).get('cookies'),
                 lambda ydl: ydl.extract_info(url, download=False)
             )
+            if not info:
+                return {'success': False, 'is_playlist': False,
+                        'error': 'No playlist entries found at this URL.'}
 
             entries_raw = info.get('entries')
             if not entries_raw:
@@ -354,10 +390,14 @@ class Api:
                     'duration': duration_str,
                 })
 
+            if not entries:
+                return {'success': False, 'is_playlist': False,
+                        'error': 'No playlist entries found at this URL.'}
+
             return {
                 'success': True,
                 'is_playlist': True,
-                'title': info.get('title', 'Untitled Playlist'),
+                'title': info.get('title') or 'Untitled Playlist',
                 'uploader': info.get('uploader') or info.get('channel') or 'Unknown Source',
                 'count': len(entries),
                 'entries': entries,
@@ -571,12 +611,15 @@ class Api:
                 'quiet': True,
                 'no_warnings': True,
                 'extract_flat': False,
-                'nocheckcertificate': True
+                'nocheckcertificate': True,
+                'js_runtimes': self._js_runtimes(),
             }
             info, cookie_warning = self._run_ydl(
                 ydl_opts, (options or {}).get('cookies'),
                 lambda ydl: ydl.extract_info(url, download=False)
             )
+            if not info:
+                return {'success': False, 'error': 'Could not extract metadata for this URL.'}
 
             if 'entries' in info:
                 return {
@@ -585,10 +628,14 @@ class Api:
                     'error': 'This URL is a playlist. Open the playlist browser to pick entries.'
                 }
 
-            duration_secs = info.get('duration', 0)
-            minutes = duration_secs // 60
-            seconds = duration_secs % 60
-            duration_str = f"{minutes:02d}:{seconds:02d}"
+            raw_dur = info.get('duration')
+            if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                duration_secs = int(raw_dur)
+                hours, rem = divmod(duration_secs, 3600)
+                minutes, seconds = divmod(rem, 60)
+                duration_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+            else:
+                duration_str = '00:00'
 
             # Scan streams: is there video at all, and what real heights exist?
             raw_formats = info.get('formats', []) or []
@@ -654,8 +701,8 @@ class Api:
 
             return {
                 'success': True,
-                'title': info.get('title', 'Unknown Title'),
-                'uploader': info.get('uploader', 'Unknown Creator'),
+                'title': info.get('title') or 'Unknown Title',
+                'uploader': info.get('uploader') or info.get('channel') or 'Unknown Creator',
                 'duration': duration_str,
                 'thumbnail': info.get('thumbnail', ''),
                 'id': info.get('id', ''),
@@ -859,11 +906,17 @@ class Api:
         def progress_hook(d):
             if job_id in self._cancelled:
                 raise Exception("Download cancelled by user")
-            if d['status'] == 'downloading':
-                downloaded = d.get('downloaded_bytes', 0)
-                total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-                percent = (downloaded / total * 100) if total > 0 else 0
-                speed = d.get('speed', 0)
+            status = d.get('status')
+            if status == 'downloading':
+                downloaded = d.get('downloaded_bytes') or 0
+                total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
+                if total > 0:
+                    percent = min(100.0, (downloaded / total) * 100)
+                elif d.get('fragment_count'):
+                    percent = min(100.0, ((d.get('fragment_index') or 0) / d['fragment_count']) * 100)
+                else:
+                    percent = 0
+                speed = d.get('speed') or 0
                 if speed:
                     speed_str = (f"{speed / (1024 * 1024):.1f} MB/s"
                                  if speed > 1024 * 1024
@@ -877,9 +930,9 @@ class Api:
                     'eta': d.get('_eta_str', 'N/A'),
                     'downloaded': d.get('_downloaded_bytes_str', 'N/A'),
                     'total': d.get('_total_bytes_str', 'N/A'),
-                    'filename': os.path.basename(d.get('filename', '')),
+                    'filename': os.path.basename(d.get('filename') or ''),
                 }, job_id)
-            elif d['status'] == 'finished':
+            elif status == 'finished':
                 self._send_progress({
                     'status': 'merging',
                     'percent': 100,
@@ -889,13 +942,14 @@ class Api:
         def postprocessor_hook(d):
             if job_id in self._cancelled:
                 raise Exception("Download cancelled by user")
-            if d['status'] == 'started':
+            status = d.get('status')
+            if status == 'started':
                 self._send_progress({
                     'status': 'processing',
                     'percent': 100,
-                    'message': f"Post-processor: {d['postprocessor']}...",
+                    'message': f"Post-processor: {d.get('postprocessor', 'Processing')}...",
                 }, job_id)
-            elif d['status'] == 'finished':
+            elif status == 'finished':
                 self._send_progress({
                     'status': 'processing_done',
                     'percent': 100,
@@ -905,6 +959,9 @@ class Api:
         try:
             options = options or {}
             self._send_progress({'status': 'starting', 'message': 'Initializing extraction...'}, job_id)
+
+            if download_dir:
+                os.makedirs(download_dir, exist_ok=True)
 
             is_audio_only = format_id == 'bestaudio/best'
             template = options.get('filename_template') or '%(title)s.%(ext)s'
@@ -917,7 +974,8 @@ class Api:
                 'noprogress': True,
                 'quiet': True,
                 'no_warnings': True,
-                'nocheckcertificate': True
+                'nocheckcertificate': True,
+                'js_runtimes': self._js_runtimes(),
             }
 
             # Find ffmpeg: settings exe → system PATH → bundled bin → default bin → custom session dir

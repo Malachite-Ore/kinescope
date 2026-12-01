@@ -258,6 +258,7 @@ export default function App() {
   const singleItemRef = useRef(null);   // pending single (ARCHIVE) download, for history
   const idRef = useRef(1);
   const nextId = () => idRef.current++;
+  const scanSeqRef = useRef(0);
 
   const CONCURRENCY = 3; // max simultaneous downloads
 
@@ -329,7 +330,7 @@ export default function App() {
       }
     }
 
-    if (window.pywebview) {
+    if (window.pywebview?.api) {
       init();
     } else {
       window.addEventListener('pywebviewready', init);
@@ -386,8 +387,11 @@ export default function App() {
       const t = setTimeout(() => handleScan(url), 800);
       return () => clearTimeout(t);
     } else {
+      scanSeqRef.current += 1;
       setVideoInfo(null);
       setPlaylist(null);
+      setIsLoadingInfo(false);
+      setIsLoadingPlaylist(false);
     }
     // Authentication is part of the scan, not just the download: a sign-in-gated
     // video fails at metadata time, so changing it re-scans the URL already typed.
@@ -601,6 +605,7 @@ export default function App() {
   };
 
   const handleScanInfo = async (scanUrl) => {
+    const seq = ++scanSeqRef.current;
     setError('');
     setPlaylist(null);
     setAuthNotice('');
@@ -608,6 +613,7 @@ export default function App() {
     if (window.pywebview?.api) {
       try {
         const info = await window.pywebview.api.get_video_info(scanUrl, { cookies: cookieOptions() });
+        if (seq !== scanSeqRef.current) return;
         if (info.cookie_warning) setAuthNotice(info.cookie_warning);
         if (info.success) {
           setVideoInfo(info);
@@ -615,17 +621,21 @@ export default function App() {
           // Default caption language to first available track.
           if (info.subtitles?.length) setSubLang(info.subtitles[0].code);
         } else if (info.is_playlist) {
+          setIsLoadingInfo(false);
           handleScanPlaylist(scanUrl);
+          return;
         } else {
           setError(info.error || 'Failed to scan URL metadata.');
         }
       } catch (err) {
+        if (seq !== scanSeqRef.current) return;
         setError('Error connecting to backend: ' + err.message);
       } finally {
-        setIsLoadingInfo(false);
+        if (seq === scanSeqRef.current) setIsLoadingInfo(false);
       }
     } else {
       setTimeout(() => {
+        if (seq !== scanSeqRef.current) return;
         setVideoInfo({
           title: 'Vaporwave Archival Broadcast [1989]',
           uploader: 'SynthWave Collective',
@@ -659,6 +669,7 @@ export default function App() {
   };
 
   const handleScanPlaylist = async (scanUrl) => {
+    const seq = ++scanSeqRef.current;
     setError('');
     setVideoInfo(null);
     setAuthNotice('');
@@ -666,6 +677,7 @@ export default function App() {
     if (window.pywebview?.api) {
       try {
         const res = await window.pywebview.api.get_playlist_info(scanUrl, { cookies: cookieOptions() });
+        if (seq !== scanSeqRef.current) return;
         if (res.cookie_warning) setAuthNotice(res.cookie_warning);
         if (res.success) {
           setPlaylist({
@@ -676,15 +688,19 @@ export default function App() {
           });
         } else {
           // Not actually a playlist — fall back to a single video scan.
+          setIsLoadingPlaylist(false);
           handleScanInfo(scanUrl);
+          return;
         }
       } catch (err) {
+        if (seq !== scanSeqRef.current) return;
         setError('Playlist scan failed: ' + err.message);
       } finally {
-        setIsLoadingPlaylist(false);
+        if (seq === scanSeqRef.current) setIsLoadingPlaylist(false);
       }
     } else {
       setTimeout(() => {
+        if (seq !== scanSeqRef.current) return;
         setPlaylist({
           title: 'Late Night Mixtape Vol. 3',
           uploader: 'Neon Archive',
